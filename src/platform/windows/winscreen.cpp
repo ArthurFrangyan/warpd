@@ -237,7 +237,22 @@ LRESULT CALLBACK OverlayRedrawProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
 	return DefWindowProc(hWnd, Msg, wParam, lParam);
 }
 
-static HWND create_overlay(int x, int y, int w, int h)
+static void apply_workarea_region(HWND wnd, const RECT &monitor_rect, const RECT &work_rect)
+{
+	HRGN region = CreateRectRgn(
+		work_rect.left - monitor_rect.left,
+		work_rect.top - monitor_rect.top,
+		work_rect.right - monitor_rect.left,
+		work_rect.bottom - monitor_rect.top);
+
+	if (!region)
+		return;
+
+	if (!SetWindowRgn(wnd, region, FALSE))
+		DeleteObject(region);
+}
+
+static HWND create_overlay(const RECT &monitor_rect, const RECT &work_rect)
 {
 	static WNDCLASS wc = {0};
 	static bool init = false;
@@ -255,46 +270,69 @@ static HWND create_overlay(int x, int y, int w, int h)
 		init = true;
 	}
 
-	HWND wnd = CreateWindowEx(WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST |
-				      WS_EX_LAYERED, // Optional window styles.
-				  CLASS_NAME,	     // Window class
-				  "",		     // Window text
-				  WS_POPUP,	     // Window style
+	DWORD ex_style = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
-				  // Size and position
-				  x, y, w, h,
+	int x = monitor_rect.left;
+	int y = monitor_rect.top;
+	int w = monitor_rect.right - monitor_rect.left;
+	int h = monitor_rect.bottom - monitor_rect.top;
 
-				  NULL,	     // Parent window
-				  NULL,	     // Menu
-				  hInstance, // Instance handle
-				  NULL	     // Additional application data
-	);
+	HWND wnd = CreateWindowEx(
+		ex_style,
+		CLASS_NAME,
+		"",
+		WS_POPUP,
+		x,
+		y,
+		w,
+		h,
+		NULL,
+		NULL,
+		hInstance,
+		NULL);
 
 	assert(wnd);
 
 	SetLayeredWindowAttributes(wnd, TRANSPARENT_COLOR, 0, LWA_COLORKEY);
+	apply_workarea_region(wnd, monitor_rect, work_rect);
+	SetWindowPos(wnd, HWND_TOPMOST, x, y, w, h,
+		    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
 	return wnd;
 }
 
-static BOOL CALLBACK screenCallback(HMONITOR mon, HDC hdc, LPRECT dim, LPARAM lParam)
+static BOOL CALLBACK screenCallback(HMONITOR mon, HDC hdc, LPRECT lprcMonitor, LPARAM dwData)
 {
 	AcquireMutex(mtx);
 
 	screens.emplace_back();
 	struct screen *scr = &screens.back();
 
-	scr->x = dim->left;
-	scr->y = dim->top;
-	scr->w = dim->right - dim->left;
-	scr->h = dim->bottom - dim->top;
+	MONITORINFO mi = {0};
+	mi.cbSize = sizeof(mi);
+	if (!GetMonitorInfo(mon, &mi)) {
+		if (lprcMonitor) {
+			mi.rcMonitor = *lprcMonitor;
+			mi.rcWork = mi.rcMonitor;
+		} else {
+			ZeroMemory(&mi, sizeof(mi));
+		}
+	}
 
+	RECT monitor_rect = mi.rcMonitor;
+	RECT work_rect = mi.rcWork;
+	if (work_rect.right <= work_rect.left || work_rect.bottom <= work_rect.top)
+		work_rect = monitor_rect;
+
+	scr->x = monitor_rect.left;
+	scr->y = monitor_rect.top;
+	scr->w = monitor_rect.right - monitor_rect.left;
+	scr->h = monitor_rect.bottom - monitor_rect.top;
 	scr->nboxes = 0;
 	scr->nhints = 0;
-
-	scr->overlay = create_overlay(scr->x, scr->y, scr->w, scr->h);
+	scr->overlay = create_overlay(monitor_rect, work_rect);
 	scr->dc = GetDC(scr->overlay);
 
-	ShowWindow(scr->overlay, SW_SHOW);
+	ShowWindow(scr->overlay, SW_SHOWNOACTIVATE);
 
 	ReleaseMutex(mtx);
 
@@ -306,9 +344,9 @@ static BOOL CALLBACK screenCallback(HMONITOR mon, HDC hdc, LPRECT dim, LPARAM lP
 static DWORD WINAPI uithread(void *arg)
 {
 	HANDLE init_event = reinterpret_cast<HANDLE>(arg);
-	
+
 	EnumDisplayMonitors(0, 0, screenCallback, 0);
-	
+
 	// Signal that initialization is complete
 	if (init_event) {
 		SetEvent(init_event);
