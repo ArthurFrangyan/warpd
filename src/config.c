@@ -83,7 +83,7 @@ static struct {
 	{ "grid_keys", "u i j k", "A sequence of comma delimited keybindings which are ordered bookwise with respect to grid position.", OPT_KEY },
 	{ "grid_exit", "c", "Exit grid mode and return to normal mode.", OPT_KEY },
 
-	{ "grid_size", "4", "The thickness of grid lines in pixels.", OPT_INT },
+	{ "grid_size", "2", "The thickness of grid lines in pixels.", OPT_INT },
 	{ "grid_border_size", "0", "The thickness of the grid border in pixels.", OPT_INT },
 
 	{ "grid_color", "#00ff0080", "The color of the grid.", OPT_STRING },
