@@ -3,34 +3,35 @@ import os
 Import("env")
 
 build_dir = env["WINDOWS_BUILD_DIR"]
+variant_src_dir = env["WINDOWS_VARIANT_SRC_DIR"]
 
 sources = [
-    "#/src/config.c",
-    "#/src/daemon.c",
-    "#/src/grid.c",
-    "#/src/grid_drw.c",
-    "#/src/hint.c",
-    "#/src/histfile.c",
-    "#/src/history.c",
-    "#/src/input.c",
-    "#/src/mode-loop.c",
-    "#/src/mouse.c",
-    "#/src/normal.c",
-    "#/src/screen.c",
-    "#/src/scroll.c",
-    "#/src/windows/main.cpp",
-    "#/src/windows/stubs.c",
-    "#/src/platform/windows/filemon.cpp",
-    "#/src/platform/windows/windows.cpp",
-    "#/src/platform/windows/windows_utils.cpp",
-    "#/src/platform/windows/winscreen.cpp",
+    "config.c",
+    "daemon.c",
+    "grid.c",
+    "grid_drw.c",
+    "hint.c",
+    "histfile.c",
+    "history.c",
+    "input.c",
+    "mode-loop.c",
+    "mouse.c",
+    "normal.c",
+    "screen.c",
+    "scroll.c",
+    "windows/main.cpp",
+    "windows/stubs.c",
+    "platform/windows/filemon.cpp",
+    "platform/windows/windows.cpp",
+    "platform/windows/windows_utils.cpp",
+    "platform/windows/winscreen.cpp",
 ]
 
 resource = env.RES("#/src/windows/icon.rc")
 
 program = env.Program(
     target=f"#/{build_dir}/warpd",
-    source=sources + [resource],
+    source=[f"#/{variant_src_dir}/{src}" for src in sources] + [resource],
 )
 
 Default(program)

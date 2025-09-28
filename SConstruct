@@ -63,7 +63,13 @@ env.AppendUnique(
     ]
 )
 
-env["WINDOWS_BUILD_DIR"] = os.path.join("build", "windows")
+build_dir = os.path.join("build", "windows")
+variant_src_dir = os.path.join(build_dir, "obj")
+
+env["WINDOWS_BUILD_DIR"] = build_dir
+env["WINDOWS_VARIANT_SRC_DIR"] = variant_src_dir
+
+VariantDir(variant_src_dir, "src", duplicate=False)
 
 Export("env")
 
