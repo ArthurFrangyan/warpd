@@ -305,13 +305,13 @@ static BOOL CALLBACK screenCallback(HMONITOR mon, HDC hdc, LPRECT dim, LPARAM lP
 
 static DWORD WINAPI uithread(void *arg)
 {
-	HANDLE *init_event = (HANDLE*)arg;
+	HANDLE init_event = reinterpret_cast<HANDLE>(arg);
 	
 	EnumDisplayMonitors(0, 0, screenCallback, 0);
 	
 	// Signal that initialization is complete
 	if (init_event) {
-		SetEvent(*init_event);
+		SetEvent(init_event);
 	}
 
 	while (true) {

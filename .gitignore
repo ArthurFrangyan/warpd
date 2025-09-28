@@ -12,3 +12,4 @@ dist/
 *.obj
 *.exe
 .vscode/
+.sconsign.dblite

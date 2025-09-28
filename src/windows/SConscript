@@ -1,0 +1,36 @@
+import os
+
+Import("env")
+
+build_dir = env["WINDOWS_BUILD_DIR"]
+
+sources = [
+    "#/src/config.c",
+    "#/src/daemon.c",
+    "#/src/grid.c",
+    "#/src/grid_drw.c",
+    "#/src/hint.c",
+    "#/src/histfile.c",
+    "#/src/history.c",
+    "#/src/input.c",
+    "#/src/mode-loop.c",
+    "#/src/mouse.c",
+    "#/src/normal.c",
+    "#/src/screen.c",
+    "#/src/scroll.c",
+    "#/src/windows/main.cpp",
+    "#/src/windows/stubs.c",
+    "#/src/platform/windows/filemon.cpp",
+    "#/src/platform/windows/windows.cpp",
+    "#/src/platform/windows/windows_utils.cpp",
+    "#/src/platform/windows/winscreen.cpp",
+]
+
+resource = env.RES("#/src/windows/icon.rc")
+
+program = env.Program(
+    target=f"#/{build_dir}/warpd",
+    source=sources + [resource],
+)
+
+Default(program)
