@@ -72,22 +72,32 @@ passthrough:
 
 static COLORREF str_to_colorref(const char *s)
 {
-    #define HEXVAL(c) ((c >= '0' && c <= '9') ? (c-'0') :\
-            (c >= 'a' && c <= 'f') ?  (c - 'a' + 10) :\
-            (c-'A'+10))
+	if (!s || !*s)
+		return RGB(0, 0, 0);
 
-    if (s[0] == '#')
-        s++;
+	if (s[0] == '#')
+		s++;
 
-    if (strlen(s) == 6)
-        return HEXVAL(s[5]) << 16 |
-            HEXVAL(s[4]) << 20 |
-            HEXVAL(s[3]) << 8 |
-            HEXVAL(s[2]) << 12 |
-            HEXVAL(s[1]) << 0 |
-            HEXVAL(s[0]) << 4;
+	size_t len = strlen(s);
+	if (len != 6 && len != 8)
+		return RGB(0, 0, 0);
 
-    return 0;
+	unsigned long value = strtoul(s, nullptr, 16);
+	uint8_t r, g, b, a = 0xFF;
+
+	if (len == 6) {
+		r = static_cast<uint8_t>((value >> 16) & 0xFF);
+		g = static_cast<uint8_t>((value >> 8) & 0xFF);
+		b = static_cast<uint8_t>(value & 0xFF);
+	} else {
+		r = static_cast<uint8_t>((value >> 24) & 0xFF);
+		g = static_cast<uint8_t>((value >> 16) & 0xFF);
+		b = static_cast<uint8_t>((value >> 8) & 0xFF);
+		a = static_cast<uint8_t>(value & 0xFF);
+	}
+
+	COLORREF color = RGB(r, g, b);
+	return color | (static_cast<COLORREF>(a) << 24);
 }
 
 static void utf8_encode(const wchar_t *wstr, char *buf, size_t buf_sz)
@@ -143,7 +153,12 @@ static struct input_event *input_next_event(int timeout)
 
 static void init_hint(const char *bg, const char *fg, int border_radius, const char *font_family)
 {
-	wn_screen_set_hintinfo(str_to_colorref(bg), str_to_colorref(fg));
+	COLORREF semi_transparent_black = RGB(0, 0, 0) |
+		(static_cast<COLORREF>(0x40) << 24); /* 25% opaque black */
+	COLORREF opaque_green = RGB(0, 255, 0) |
+		(static_cast<COLORREF>(0xFF) << 24);
+
+	wn_screen_set_hintinfo(semi_transparent_black, opaque_green);
 	wn_screen_set_hint_border_radius(border_radius);
 	wn_screen_set_hint_font(font_family, 14); // Default font size of 14
 }

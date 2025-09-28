@@ -1,11 +1,17 @@
 #include "windows.hpp"
 #include <vector>
 #include <memory>
-#include <map>
-#include <unordered_map>
 #include <stdexcept>
 #include <algorithm>
 #include <string>
+#include <cstdint>
+
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
 
 #define TRANSPARENT_COLOR RGB(0,0,1)
 #define AcquireMutex(mtx) assert(WaitForSingleObject(mtx, INFINITE) == WAIT_OBJECT_0)
@@ -85,100 +91,187 @@ struct screen {
 
 	HANDLE mtx;
 	HWND overlay;
-	HDC dc;
+	HDC memdc;
+	HBITMAP dib;
+	HBITMAP old_bmp;
+	uint32_t *pixels;
+	int stride;
 };
 
 static COLORREF hint_bgcol;
 static COLORREF hint_fgcol;
-static GDIObjectWrapper hint_font_wrapper(nullptr);
+static uint8_t hint_bg_alpha = 0xFF;
+static uint8_t hint_fg_alpha = 0xFF;
 static int hint_border_radius = 0;
+static GDIObjectWrapper hint_font_wrapper(nullptr);
 
 static std::vector<screen> screens;
 
-// Improved brush cache with better performance
-class BrushCache {
-private:
-    std::unordered_map<COLORREF, GDIObjectWrapper> cache_;
-    
-public:
-    HBRUSH getBrush(COLORREF color) {
-        auto it = cache_.find(color);
-        if (it != cache_.end()) {
-            return static_cast<HBRUSH>(it->second.get());
-        }
-        
-        HBRUSH brush = CreateSolidBrush(color);
-        if (!brush) {
-            throw std::runtime_error("Failed to create solid brush");
-        }
-        
-        cache_.emplace(color, GDIObjectWrapper(brush));
-        return brush;
-    }
-    
-    void clear() {
-        cache_.clear();
-    }
-};
+static inline uint32_t colorref_to_argb(COLORREF color, uint8_t alpha = 0xFF)
+{
+	uint8_t a = alpha;
+	uint8_t r = GetRValue(color);
+	uint8_t g = GetGValue(color);
+	uint8_t b = GetBValue(color);
 
-static BrushCache brush_cache;
+	if (a < 0xFF) {
+		r = static_cast<uint8_t>((r * a + 127) / 255);
+		g = static_cast<uint8_t>((g * a + 127) / 255);
+		b = static_cast<uint8_t>((b * a + 127) / 255);
+	}
+
+	return (static_cast<uint32_t>(alpha) << 24) |
+	       (static_cast<uint32_t>(r) << 16) |
+	       (static_cast<uint32_t>(g) << 8) |
+	       static_cast<uint32_t>(b);
+}
+
+static inline bool clip_rect_to_screen(const RECT &rect, int width, int height, RECT &out)
+{
+	out.left = std::max<LONG>(rect.left, 0);
+	out.top = std::max<LONG>(rect.top, 0);
+	out.right = std::min<LONG>(rect.right, static_cast<LONG>(width));
+	out.bottom = std::min<LONG>(rect.bottom, static_cast<LONG>(height));
+	return !(out.left >= out.right || out.top >= out.bottom);
+}
+
+static inline void fill_rect_argb(struct screen *scr, const RECT &rect, uint32_t argb)
+{
+	if (!scr->pixels)
+		return;
+
+	RECT clipped;
+	if (!clip_rect_to_screen(rect, scr->w, scr->h, clipped))
+		return;
+
+	for (int y = clipped.top; y < clipped.bottom; ++y) {
+		uint32_t *row = scr->pixels + static_cast<size_t>(y) * scr->stride;
+		for (int x = clipped.left; x < clipped.right; ++x)
+			row[x] = argb;
+	}
+}
+
+static inline void ensure_alpha_opaque(struct screen *scr, const RECT &rect, uint32_t bg_argb)
+{
+	if (!scr->pixels)
+		return;
+
+	RECT clipped;
+	if (!clip_rect_to_screen(rect, scr->w, scr->h, clipped))
+		return;
+
+	for (int y = clipped.top; y < clipped.bottom; ++y) {
+		uint32_t *row = scr->pixels + static_cast<size_t>(y) * scr->stride;
+		for (int x = clipped.left; x < clipped.right; ++x) {
+			if (row[x] != bg_argb)
+				row[x] |= 0xFF000000u;
+		}
+	}
+}
+
+static void present_screen(struct screen *scr)
+{
+	if (!scr->memdc)
+		return;
+
+	POINT src = {0, 0};
+	POINT dst = {scr->x, scr->y};
+	SIZE size = {scr->w, scr->h};
+	BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+	UpdateLayeredWindow(scr->overlay, NULL, &dst, &size, scr->memdc, &src, 0, &blend, ULW_ALPHA);
+}
+
+static void init_screen_surface(struct screen *scr)
+{
+	HDC screen_dc = GetDC(NULL);
+	if (!screen_dc)
+		throw std::runtime_error("Failed to acquire screen DC");
+
+	scr->memdc = CreateCompatibleDC(screen_dc);
+	ReleaseDC(NULL, screen_dc);
+	if (!scr->memdc)
+		throw std::runtime_error("Failed to create memory DC");
+
+	BITMAPINFO bmi = {0};
+	bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+	bmi.bmiHeader.biWidth = scr->w;
+	bmi.bmiHeader.biHeight = -scr->h; // Top-down
+	bmi.bmiHeader.biPlanes = 1;
+	bmi.bmiHeader.biBitCount = 32;
+	bmi.bmiHeader.biCompression = BI_RGB;
+
+	void *bits = nullptr;
+	scr->dib = CreateDIBSection(scr->memdc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+	if (!scr->dib || !bits)
+		throw std::runtime_error("Failed to create overlay DIB section");
+
+	scr->old_bmp = static_cast<HBITMAP>(SelectObject(scr->memdc, scr->dib));
+	scr->pixels = static_cast<uint32_t *>(bits);
+	scr->stride = scr->w;
+	std::fill_n(scr->pixels, static_cast<size_t>(scr->stride) * scr->h, 0);
+	SetBkMode(scr->memdc, TRANSPARENT);
+}
+
+static void destroy_screen_surface(struct screen *scr)
+{
+	if (scr->memdc) {
+		if (scr->old_bmp)
+			SelectObject(scr->memdc, scr->old_bmp);
+		if (scr->dib)
+			DeleteObject(scr->dib);
+		DeleteDC(scr->memdc);
+	}
+	scr->memdc = NULL;
+	scr->dib = NULL;
+	scr->old_bmp = NULL;
+	scr->pixels = NULL;
+	scr->stride = 0;
+}
 
 static void draw_hints(struct screen *scr)
 {
 	try {
-		// Use RAII for brush management
-		GDIObjectWrapper bgbrush_wrapper(CreateSolidBrush(hint_bgcol));
-		if (!bgbrush_wrapper.get()) {
-			throw std::runtime_error("Failed to create background brush");
-		}
-		
-		HBRUSH bgbrush = static_cast<HBRUSH>(bgbrush_wrapper.get());
+		if (!scr->memdc || !scr->pixels)
+			return;
+
 		HFONT old_font = NULL;
 
-		SetBkColor(scr->dc, hint_bgcol);
-		SetTextColor(scr->dc, hint_fgcol);
-
-		// Set the hint font if available
-		if (hint_font_wrapper.get()) {
-			old_font = static_cast<HFONT>(SelectObject(scr->dc, hint_font_wrapper.get()));
+		// Draw boxes to pixel buffer
+		for (size_t i = 0; i < scr->nboxes; i++) {
+			RECT box_rect = scr->boxes[i].rect;
+			fill_rect_argb(scr, box_rect, colorref_to_argb(scr->boxes[i].color));
 		}
+
+		// Draw hints background in pixel buffer
+		uint32_t bg_argb = colorref_to_argb(hint_bgcol, hint_bg_alpha);
+		for (size_t i = 0; i < scr->nhints; i++) {
+			const struct hint *h = &scr->hints[i];
+			RECT rect = {h->x, h->y, h->x + h->w, h->y + h->h};
+			fill_rect_argb(scr, rect, bg_argb);
+		}
+
+		// Draw hints text via GDI on top
+		SetTextColor(scr->memdc, hint_fgcol);
+		if (hint_font_wrapper.get())
+			old_font = static_cast<HFONT>(SelectObject(scr->memdc, hint_font_wrapper.get()));
 
 		for (size_t i = 0; i < scr->nhints; i++) {
-			RECT rect;
-			const struct hint *h = &scr->hints[i];
-
-			rect.left = h->x;
-			rect.top = h->y;
-			rect.right = h->x + h->w;
-			rect.bottom = h->y + h->h;
-
-			// Draw background with optional border radius
-			if (hint_border_radius > 0) {
-				// For now, use regular rectangle. TODO: implement rounded rectangles
-				FillRect(scr->dc, &rect, bgbrush);
-			} else {
-				FillRect(scr->dc, &rect, bgbrush);
-			}
-
-			// Convert UTF-8 to wide string for proper Unicode support
-			int label_len = MultiByteToWideChar(CP_UTF8, 0, h->label, -1, NULL, 0);
+			RECT rect = {scr->hints[i].x, scr->hints[i].y, scr->hints[i].x + scr->hints[i].w, scr->hints[i].y + scr->hints[i].h};
+			int label_len = MultiByteToWideChar(CP_UTF8, 0, scr->hints[i].label, -1, NULL, 0);
 			if (label_len > 0) {
-				// Use RAII for string management
 				std::vector<wchar_t> wlabel(label_len);
-				MultiByteToWideChar(CP_UTF8, 0, h->label, -1, wlabel.data(), label_len);
-				
-				// Draw text with proper Unicode support
-				DrawTextW(scr->dc, wlabel.data(), -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+				MultiByteToWideChar(CP_UTF8, 0, scr->hints[i].label, -1, wlabel.data(), label_len);
+				DrawTextW(scr->memdc, wlabel.data(), -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 			} else {
-				// Fallback to ANSI if UTF-8 conversion fails
-				DrawTextA(scr->dc, h->label, -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+				DrawTextA(scr->memdc, scr->hints[i].label, -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 			}
+			ensure_alpha_opaque(scr, rect, bg_argb);
 		}
 
-		// Restore old font
-		if (old_font) {
-			SelectObject(scr->dc, old_font);
-		}
+		if (old_font)
+			SelectObject(scr->memdc, old_font);
+
+		present_screen(scr);
 	} catch (const std::exception& e) {
 		// Log error but don't crash the application
 		OutputDebugStringA(("Error in draw_hints: " + std::string(e.what()) + "\n").c_str());
@@ -187,23 +280,10 @@ static void draw_hints(struct screen *scr)
 
 static void clear(struct screen *scr)
 {
-	RECT rect;
-	static GDIObjectWrapper br_wrapper(nullptr);
-	
-	if (!br_wrapper.get()) {
-		HBRUSH br = CreateSolidBrush(TRANSPARENT_COLOR);
-		if (!br) {
-			throw std::runtime_error("Failed to create transparent brush");
-		}
-		br_wrapper = GDIObjectWrapper(br);
-	}
+	if (!scr->pixels)
+		return;
 
-	rect.left = scr->x;
-	rect.top = scr->y;
-	rect.right = scr->x + scr->w;
-	rect.bottom = scr->y + scr->h;
-
-	FillRect(scr->dc, &rect, static_cast<HBRUSH>(br_wrapper.get()));
+	std::fill_n(scr->pixels, static_cast<size_t>(scr->stride) * scr->h, 0);
 }
 
 static void redraw(struct screen *scr)
@@ -211,13 +291,6 @@ static void redraw(struct screen *scr)
 	try {
 		clear(scr);
 		
-		// Use the improved brush cache
-		for (size_t i = 0; i < scr->nboxes; i++) {
-			COLORREF color = scr->boxes[i].color;
-			HBRUSH brush = brush_cache.getBrush(color);
-			FillRect(scr->dc, &scr->boxes[i].rect, brush);
-		}
-
 		draw_hints(scr);
 	} catch (const std::exception& e) {
 		// Log error but don't crash the application
@@ -293,19 +366,18 @@ static HWND create_overlay(const RECT &monitor_rect, const RECT &work_rect)
 
 	assert(wnd);
 
-	SetLayeredWindowAttributes(wnd, TRANSPARENT_COLOR, 0, LWA_COLORKEY);
 	apply_workarea_region(wnd, monitor_rect, work_rect);
 	SetWindowPos(wnd, HWND_TOPMOST, x, y, w, h,
 		    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
 	return wnd;
 }
-
 static BOOL CALLBACK screenCallback(HMONITOR mon, HDC hdc, LPRECT lprcMonitor, LPARAM dwData)
 {
 	AcquireMutex(mtx);
 
 	screens.emplace_back();
 	struct screen *scr = &screens.back();
+	ZeroMemory(scr, sizeof(*scr));
 
 	MONITORINFO mi = {0};
 	mi.cbSize = sizeof(mi);
@@ -327,16 +399,37 @@ static BOOL CALLBACK screenCallback(HMONITOR mon, HDC hdc, LPRECT lprcMonitor, L
 	scr->y = monitor_rect.top;
 	scr->w = monitor_rect.right - monitor_rect.left;
 	scr->h = monitor_rect.bottom - monitor_rect.top;
-	scr->nboxes = 0;
-	scr->nhints = 0;
-	scr->overlay = create_overlay(monitor_rect, work_rect);
-	scr->dc = GetDC(scr->overlay);
 
-	ShowWindow(scr->overlay, SW_SHOWNOACTIVATE);
+	BOOL result = TRUE;
+	try {
+		scr->overlay = create_overlay(monitor_rect, work_rect);
+		init_screen_surface(scr);
+		clear(scr);
+		present_screen(scr);
+		ShowWindow(scr->overlay, SW_SHOWNOACTIVATE);
+	} catch (const std::exception &e) {
+		OutputDebugStringA(("screenCallback error: " + std::string(e.what()) + "\n").c_str());
+		destroy_screen_surface(scr);
+		if (scr->overlay) {
+			DestroyWindow(scr->overlay);
+			scr->overlay = NULL;
+		}
+		screens.pop_back();
+		result = FALSE;
+	} catch (...) {
+		OutputDebugStringA("screenCallback error: unknown exception\n");
+		destroy_screen_surface(scr);
+		if (scr->overlay) {
+			DestroyWindow(scr->overlay);
+			scr->overlay = NULL;
+		}
+		screens.pop_back();
+		result = FALSE;
+	}
 
 	ReleaseMutex(mtx);
 
-	return TRUE;
+	return result;
 }
 
 /* Main draw loop. */
@@ -345,26 +438,24 @@ static DWORD WINAPI uithread(void *arg)
 {
 	HANDLE init_event = reinterpret_cast<HANDLE>(arg);
 
-	EnumDisplayMonitors(0, 0, screenCallback, 0);
+	EnumDisplayMonitors(nullptr, nullptr, screenCallback, 0);
 
-	// Signal that initialization is complete
-	if (init_event) {
+	if (init_event)
 		SetEvent(init_event);
-	}
 
-	while (true) {
-		MSG msg;
-		GetMessage(&msg, 0, 0, 0);
-
+	MSG msg;
+	while (GetMessage(&msg, nullptr, 0, 0)) {
 		AcquireMutex(mtx);
 
 		DispatchMessage(&msg);
 
 		if (msg.message == WM_USER)
-			redraw((struct screen *)msg.lParam);
+			redraw(reinterpret_cast<struct screen *>(msg.lParam));
 
 		ReleaseMutex(mtx);
 	}
+
+	return 0;
 }
 
 /* internal screen API */
@@ -424,8 +515,13 @@ extern "C" void wn_screen_clear(struct screen *scr)
 
 extern "C" void wn_screen_set_hintinfo(COLORREF _hint_bgcol, COLORREF _hint_fgcol)
 {
-	hint_bgcol = _hint_bgcol;
-	hint_fgcol = _hint_fgcol;
+	hint_bg_alpha = static_cast<uint8_t>((static_cast<uint32_t>(_hint_bgcol) >> 24) & 0xFF);
+	hint_fg_alpha = static_cast<uint8_t>((static_cast<uint32_t>(_hint_fgcol) >> 24) & 0xFF);
+	if (!hint_fg_alpha)
+		hint_fg_alpha = 0xFF;
+
+	hint_bgcol = _hint_bgcol & 0x00FFFFFF;
+	hint_fgcol = _hint_fgcol & 0x00FFFFFF;
 }
 
 extern "C" void wn_screen_set_hint_font(const char *font_family, int font_size)
@@ -505,9 +601,9 @@ extern "C" void wn_init_screen()
 			OutputDebugStringA("Warning: Screen initialization timeout, using fallback\n");
 		}
 	} catch (const std::exception& e) {
-		// Log error and rethrow as this is a critical initialization failure
+		// Log error and terminate gracefully (no exceptions across extern "C" boundary)
 		OutputDebugStringA(("Critical error in wn_init_screen: " + std::string(e.what()) + "\n").c_str());
-		throw;
+		ExitProcess(1);
 	}
 }
 
