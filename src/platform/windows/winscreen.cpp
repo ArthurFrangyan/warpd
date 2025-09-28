@@ -113,18 +113,19 @@ static std::vector<screen> screens;
 
 static inline uint32_t colorref_to_argb(COLORREF color, uint8_t alpha = 0xFF)
 {
-	uint8_t a = alpha;
+	uint8_t stored_alpha = static_cast<uint8_t>((static_cast<uint32_t>(color) >> 24) & 0xFF);
+	uint8_t effective_alpha = stored_alpha ? stored_alpha : alpha;
 	uint8_t r = GetRValue(color);
 	uint8_t g = GetGValue(color);
 	uint8_t b = GetBValue(color);
 
-	if (a < 0xFF) {
-		r = static_cast<uint8_t>((r * a + 127) / 255);
-		g = static_cast<uint8_t>((g * a + 127) / 255);
-		b = static_cast<uint8_t>((b * a + 127) / 255);
+	if (effective_alpha < 0xFF) {
+		r = static_cast<uint8_t>((r * effective_alpha + 127) / 255);
+		g = static_cast<uint8_t>((g * effective_alpha + 127) / 255);
+		b = static_cast<uint8_t>((b * effective_alpha + 127) / 255);
 	}
 
-	return (static_cast<uint32_t>(alpha) << 24) |
+	return (static_cast<uint32_t>(effective_alpha) << 24) |
 	       (static_cast<uint32_t>(r) << 16) |
 	       (static_cast<uint32_t>(g) << 8) |
 	       static_cast<uint32_t>(b);
@@ -174,7 +175,6 @@ static inline void ensure_alpha_opaque(struct screen *scr, const RECT &rect, uin
 }
 
 static void set_overlay_region(struct screen *scr, bool cover_monitor);
-static void ensure_taskbar_on_top(void);
 
 static void present_screen(struct screen *scr)
 {
@@ -212,7 +212,6 @@ static void present_screen(struct screen *scr)
 	UpdateLayeredWindow(scr->overlay, NULL, &dst, &size, scr->memdc, &src, 0, &blend, ULW_ALPHA);
 	SetWindowPos(scr->overlay, HWND_TOPMOST, 0, 0, 0, 0,
 		    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
-	ensure_taskbar_on_top();
 }
 
 static void init_screen_surface(struct screen *scr)
@@ -361,15 +360,6 @@ static void set_overlay_region(struct screen *scr, bool cover_monitor)
 		DeleteObject(region);
 
 	scr->overlay_covering_monitor = cover_monitor;
-}
-
-static void ensure_taskbar_on_top(void)
-{
-	HWND taskbar = FindWindowA("Shell_TrayWnd", NULL);
-	if (taskbar) {
-		SetWindowPos(taskbar, HWND_TOPMOST, 0, 0, 0, 0,
-			    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
-	}
 }
 
 static HWND create_overlay(const RECT &monitor_rect, const RECT &work_rect)

@@ -86,7 +86,7 @@ static struct {
 	{ "grid_size", "4", "The thickness of grid lines in pixels.", OPT_INT },
 	{ "grid_border_size", "0", "The thickness of the grid border in pixels.", OPT_INT },
 
-	{ "grid_color", "#1c1c1e", "The color of the grid.", OPT_STRING },
+	{ "grid_color", "#00ff0080", "The color of the grid.", OPT_STRING },
 	{ "grid_border_color", "#ffffff", "The color of the grid border.", OPT_STRING },
 
 	{ "hint_bgcolor", "#1c1c1e", "The background hint color.", OPT_STRING },
