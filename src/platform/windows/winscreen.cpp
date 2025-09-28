@@ -96,6 +96,10 @@ struct screen {
 	HBITMAP old_bmp;
 	uint32_t *pixels;
 	int stride;
+	RECT monitor_rect;
+	RECT work_rect;
+	bool overlay_covering_monitor;
+	bool overlay_visible;
 };
 
 static COLORREF hint_bgcol;
@@ -169,16 +173,46 @@ static inline void ensure_alpha_opaque(struct screen *scr, const RECT &rect, uin
 	}
 }
 
+static void set_overlay_region(struct screen *scr, bool cover_monitor);
+static void ensure_taskbar_on_top(void);
+
 static void present_screen(struct screen *scr)
 {
 	if (!scr->memdc)
 		return;
 
+	bool has_content = (scr->nhints > 0) || (scr->nboxes > 0);
+	if (!has_content) {
+		if (scr->overlay_visible) {
+			SetWindowPos(scr->overlay, HWND_NOTOPMOST,
+				    scr->monitor_rect.left, scr->monitor_rect.top,
+				    scr->monitor_rect.right - scr->monitor_rect.left,
+				    scr->monitor_rect.bottom - scr->monitor_rect.top,
+				    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_HIDEWINDOW);
+			scr->overlay_visible = false;
+		}
+		if (scr->overlay_covering_monitor)
+			set_overlay_region(scr, false);
+		return;
+	}
+
+	if (!scr->overlay_covering_monitor)
+		set_overlay_region(scr, true);
+
 	POINT src = {0, 0};
 	POINT dst = {scr->x, scr->y};
 	SIZE size = {scr->w, scr->h};
 	BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+	if (!scr->overlay_visible) {
+		ShowWindow(scr->overlay, SW_SHOWNOACTIVATE);
+		scr->overlay_visible = true;
+	}
+	SetWindowPos(scr->overlay, HWND_TOPMOST, scr->x, scr->y, scr->w, scr->h,
+		    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
 	UpdateLayeredWindow(scr->overlay, NULL, &dst, &size, scr->memdc, &src, 0, &blend, ULW_ALPHA);
+	SetWindowPos(scr->overlay, HWND_TOPMOST, 0, 0, 0, 0,
+		    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
+	ensure_taskbar_on_top();
 }
 
 static void init_screen_surface(struct screen *scr)
@@ -310,19 +344,32 @@ LRESULT CALLBACK OverlayRedrawProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lP
 	return DefWindowProc(hWnd, Msg, wParam, lParam);
 }
 
-static void apply_workarea_region(HWND wnd, const RECT &monitor_rect, const RECT &work_rect)
+static void set_overlay_region(struct screen *scr, bool cover_monitor)
 {
-	HRGN region = CreateRectRgn(
-		work_rect.left - monitor_rect.left,
-		work_rect.top - monitor_rect.top,
-		work_rect.right - monitor_rect.left,
-		work_rect.bottom - monitor_rect.top);
+	const RECT &target = cover_monitor ? scr->monitor_rect : scr->work_rect;
 
+	int left = target.left - scr->monitor_rect.left;
+	int top = target.top - scr->monitor_rect.top;
+	int right = target.right - scr->monitor_rect.left;
+	int bottom = target.bottom - scr->monitor_rect.top;
+
+	HRGN region = CreateRectRgn(left, top, right, bottom);
 	if (!region)
 		return;
 
-	if (!SetWindowRgn(wnd, region, FALSE))
+	if (!SetWindowRgn(scr->overlay, region, FALSE))
 		DeleteObject(region);
+
+	scr->overlay_covering_monitor = cover_monitor;
+}
+
+static void ensure_taskbar_on_top(void)
+{
+	HWND taskbar = FindWindowA("Shell_TrayWnd", NULL);
+	if (taskbar) {
+		SetWindowPos(taskbar, HWND_TOPMOST, 0, 0, 0, 0,
+			    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
+	}
 }
 
 static HWND create_overlay(const RECT &monitor_rect, const RECT &work_rect)
@@ -338,13 +385,11 @@ static HWND create_overlay(const RECT &monitor_rect, const RECT &work_rect)
 		wc.lpfnWndProc = OverlayRedrawProc; // Window callback function
 		wc.hInstance = hInstance;
 		wc.lpszClassName = CLASS_NAME;
-
 		RegisterClass(&wc);
 		init = true;
 	}
 
 	DWORD ex_style = WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-
 	int x = monitor_rect.left;
 	int y = monitor_rect.top;
 	int w = monitor_rect.right - monitor_rect.left;
@@ -366,9 +411,8 @@ static HWND create_overlay(const RECT &monitor_rect, const RECT &work_rect)
 
 	assert(wnd);
 
-	apply_workarea_region(wnd, monitor_rect, work_rect);
-	SetWindowPos(wnd, HWND_TOPMOST, x, y, w, h,
-		    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+	SetWindowPos(wnd, HWND_NOTOPMOST, x, y, w, h,
+		    SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_HIDEWINDOW);
 	return wnd;
 }
 static BOOL CALLBACK screenCallback(HMONITOR mon, HDC hdc, LPRECT lprcMonitor, LPARAM dwData)
@@ -399,14 +443,20 @@ static BOOL CALLBACK screenCallback(HMONITOR mon, HDC hdc, LPRECT lprcMonitor, L
 	scr->y = monitor_rect.top;
 	scr->w = monitor_rect.right - monitor_rect.left;
 	scr->h = monitor_rect.bottom - monitor_rect.top;
+	scr->monitor_rect = monitor_rect;
+	scr->work_rect = work_rect;
+	scr->overlay_covering_monitor = false;
+	scr->overlay_visible = false;
 
 	BOOL result = TRUE;
 	try {
 		scr->overlay = create_overlay(monitor_rect, work_rect);
+		set_overlay_region(scr, false);
 		init_screen_surface(scr);
 		clear(scr);
 		present_screen(scr);
-		ShowWindow(scr->overlay, SW_SHOWNOACTIVATE);
+		ShowWindow(scr->overlay, SW_HIDE);
+		scr->overlay_visible = false;
 	} catch (const std::exception &e) {
 		OutputDebugStringA(("screenCallback error: " + std::string(e.what()) + "\n").c_str());
 		destroy_screen_surface(scr);
