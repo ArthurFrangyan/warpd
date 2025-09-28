@@ -3,6 +3,10 @@
 #include <cstdlib>
 #include <vector>
 #include <memory>
+#include <unordered_map>
+#include <stdexcept>
+#include <algorithm>
+#include <string>
 
 extern "C" {
 #include "windows.hpp"
@@ -255,8 +259,8 @@ static void scroll(int direction)
 
 static const char *input_lookup_name(uint8_t code, int shifted)
 {
-	static std::vector<std::unique_ptr<char[]>> keymap(256);
-	static std::vector<std::unique_ptr<char[]>> shifted_keymap(256);
+	static std::vector<std::string> keymap(256);
+	static std::vector<std::string> shifted_keymap(256);
 	static bool init = false;
 
 	// FIXME: account for keymap changes.
@@ -265,40 +269,41 @@ static const char *input_lookup_name(uint8_t code, int shifted)
 		uint8_t state[256] = {0};
 
 		for (int code = 0; code < 256; code++) {
-			keymap[code] = std::make_unique<char[]>(64);
-			shifted_keymap[code] = std::make_unique<char[]>(64);
+			keymap[code].resize(64);
+			shifted_keymap[code].resize(64);
 
 			state[VK_SHIFT] = 0;
 			int ret = ToUnicode(code, 0, state, buf, sizeof buf / sizeof buf[0], 0);
-			utf8_encode(buf, keymap[code].get(), 64);
+			utf8_encode(buf, keymap[code].data(), 64);
 			if (!ret)
-				strcpy_s(keymap[code].get(), 64, "UNKNOWN");
+				keymap[code] = "UNKNOWN";
 
 			state[VK_SHIFT] = 0xff;
 			ret = ToUnicode(code, 0, state, buf, sizeof buf / sizeof buf[0], 0);
-			utf8_encode(buf, shifted_keymap[code].get(), 64);
+			utf8_encode(buf, shifted_keymap[code].data(), 64);
 			if (!ret)
-				strcpy_s(shifted_keymap[code].get(), 64, "UNKNOWN");
+				shifted_keymap[code] = "UNKNOWN";
 
+			// Use string operations instead of strcpy_s
 			switch (keymap[code][0]) {
-				case '\033': strcpy_s(keymap[code].get(), 64, "esc"); break;
-				case '\x08': strcpy_s(keymap[code].get(), 64, "backspace"); break;
-				case '\x0d': strcpy_s(keymap[code].get(), 64, "enter"); break;
-				case '\x20': strcpy_s(keymap[code].get(), 64, "space"); break;
+				case '\033': keymap[code] = "esc"; break;
+				case '\x08': keymap[code] = "backspace"; break;
+				case '\x0d': keymap[code] = "enter"; break;
+				case '\x20': keymap[code] = "space"; break;
 			}
 		}
 
 		// Fix up conflicting codes
-		strcpy_s(keymap[0x6E].get(), 64, "decimal"); // Avoid conflict with "." (0xBE)
-		strcpy_s(shifted_keymap[0x6E].get(), 64, "decimal"); // Avoid conflict with "." (0xBE)
+		keymap[0x6E] = "decimal"; // Avoid conflict with "." (0xBE)
+		shifted_keymap[0x6E] = "decimal"; // Avoid conflict with "." (0xBE)
 
 		init = true;
 	}
 
 	if (shifted)
-		return shifted_keymap[code].get();
+		return shifted_keymap[code].c_str();
 	else
-		return keymap[code].get();
+		return keymap[code].c_str();
 }
 
 static void send_key(uint8_t code, int pressed)
@@ -323,15 +328,26 @@ static void copy_selection()
 static uint8_t input_lookup_code(const char *name, int *shifted)
 {
 	// TODO: fixme (eliminate input_lookup_code in platform.h and move reverse lookups into the calling code)
+	
+	if (!name || !shifted) {
+		return 0;
+	}
 
-	for (int i = 0; i < 256; i++) {
-		if (!strcmp(input_lookup_name(i, 0), name)) {
-			*shifted = 0;
-			return i;
-		} else if (!strcmp(input_lookup_name(i, 1), name)) {
-			*shifted = 1;
-			return i;
+	try {
+		std::string name_str(name);
+		
+		for (int i = 0; i < 256; i++) {
+			if (name_str == input_lookup_name(i, 0)) {
+				*shifted = 0;
+				return static_cast<uint8_t>(i);
+			} else if (name_str == input_lookup_name(i, 1)) {
+				*shifted = 1;
+				return static_cast<uint8_t>(i);
+			}
 		}
+	} catch (const std::exception& e) {
+		// Log error but don't crash
+		OutputDebugStringA(("Error in input_lookup_code: " + std::string(e.what()) + "\n").c_str());
 	}
 
 	return 0;
@@ -445,37 +461,52 @@ static void commit()
 
 void platform_run(int (*main)(struct platform *platform))
 {
-	SetWindowsHookEx(WH_KEYBOARD_LL, keyboardHook, GetModuleHandle(NULL), 0);
-	wn_init_screen();
+	try {
+		HHOOK hook = SetWindowsHookEx(WH_KEYBOARD_LL, keyboardHook, GetModuleHandle(NULL), 0);
+		if (!hook) {
+			throw std::runtime_error("Failed to set keyboard hook");
+		}
+		
+		wn_init_screen();
 
-	static struct platform platform = {0};
+		static struct platform platform = {0};
 
-	platform.init_hint = init_hint;
-	platform.hint_draw = hint_draw;
-	platform.screen_draw_box = screen_draw_box;
-	platform.input_next_event = input_next_event;
-	platform.input_wait = input_wait;
-	platform.screen_clear = screen_clear;
+		platform.init_hint = init_hint;
+		platform.hint_draw = hint_draw;
+		platform.screen_draw_box = screen_draw_box;
+		platform.input_next_event = input_next_event;
+		platform.input_wait = input_wait;
+		platform.screen_clear = screen_clear;
 
-	platform.screen_get_dimensions = screen_get_dimensions;
-	platform.screen_list = screen_list;
-	platform.scroll = scroll;
-	platform.mouse_click = mouse_click;
-	platform.mouse_down = mouse_down;
-	platform.mouse_get_position = mouse_get_position;
-	platform.mouse_hide = mouse_hide;
-	platform.mouse_move = mouse_move;
-	platform.mouse_show = mouse_show;
-	platform.mouse_up = mouse_up;
-	platform.input_ungrab_keyboard = input_ungrab_keyboard;
-	platform.commit = commit;
-	platform.copy_selection = copy_selection;
-	platform.input_grab_keyboard = input_grab_keyboard;
-	platform.input_lookup_code = input_lookup_code;
-	platform.input_lookup_name = input_lookup_name;
-	platform.monitor_file = wn_monitor_file;
+		platform.screen_get_dimensions = screen_get_dimensions;
+		platform.screen_list = screen_list;
+		platform.scroll = scroll;
+		platform.mouse_click = mouse_click;
+		platform.mouse_down = mouse_down;
+		platform.mouse_get_position = mouse_get_position;
+		platform.mouse_hide = mouse_hide;
+		platform.mouse_move = mouse_move;
+		platform.mouse_show = mouse_show;
+		platform.mouse_up = mouse_up;
+		platform.input_ungrab_keyboard = input_ungrab_keyboard;
+		platform.commit = commit;
+		platform.copy_selection = copy_selection;
+		platform.input_grab_keyboard = input_grab_keyboard;
+		platform.input_lookup_code = input_lookup_code;
+		platform.input_lookup_name = input_lookup_name;
+		platform.monitor_file = wn_monitor_file;
 
-	exit(main(&platform));
+		int result = main(&platform);
+		
+		// Clean up hook
+		UnhookWindowsHookEx(hook);
+		
+		exit(result);
+	} catch (const std::exception& e) {
+		// Log critical error
+		OutputDebugStringA(("Critical error in platform_run: " + std::string(e.what()) + "\n").c_str());
+		exit(1);
+	}
 }
 
 } // extern "C"

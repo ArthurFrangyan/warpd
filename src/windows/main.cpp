@@ -9,6 +9,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <memory>
+#include <stdexcept>
 #include <io.h>
 #include <fcntl.h>
 #include <windows.h>
@@ -87,52 +89,86 @@ static LRESULT CALLBACK IconWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARA
 
 static void init_icon(HICON icon)
 {
-	static WNDCLASS wc = {0};
-	static bool init = false;
+	try {
+		static WNDCLASS wc = {0};
+		static bool init = false;
 
-	const char CLASS_NAME[] = "warpd-iconwindow";
+		const char CLASS_NAME[] = "warpd-iconwindow";
 
-	HINSTANCE hInstance = GetModuleHandle(NULL);
+		HINSTANCE hInstance = GetModuleHandle(NULL);
+		if (!hInstance) {
+			throw std::runtime_error("Failed to get module handle");
+		}
 
-	wc.lpfnWndProc = IconWindowProc; // Window callback function
-	wc.hInstance = hInstance;
-	wc.lpszClassName = CLASS_NAME;
-	wc.hbrBackground = CreateSolidBrush(RGB(255,0,0));
+		wc.lpfnWndProc = IconWindowProc; // Window callback function
+		wc.hInstance = hInstance;
+		wc.lpszClassName = CLASS_NAME;
+		wc.hbrBackground = CreateSolidBrush(RGB(255,0,0));
 
-	RegisterClass(&wc);
+		if (!RegisterClass(&wc)) {
+			DWORD error = GetLastError();
+			if (error != ERROR_CLASS_ALREADY_EXISTS) {
+				throw std::runtime_error("Failed to register window class: " + std::to_string(error));
+			}
+		}
 
-	icon_wnd = CreateWindowEx(WS_EX_TOOLWINDOW, CLASS_NAME, "warpd", WS_OVERLAPPEDWINDOW, 1, 1, 1, 1, NULL, NULL, hInstance, NULL);
+		icon_wnd = CreateWindowEx(WS_EX_TOOLWINDOW, CLASS_NAME, "warpd", WS_OVERLAPPEDWINDOW, 1, 1, 1, 1, NULL, NULL, hInstance, NULL);
 
-	assert(icon_wnd);
+		if (!icon_wnd) {
+			throw std::runtime_error("Failed to create icon window");
+		}
 
-	NOTIFYICONDATA nic = {0};
+		NOTIFYICONDATA nic = {0};
 
-	strcpy_s(nic.szTip, "warpd");
-	nic.hIcon = icon;
-	nic.cbSize = sizeof(NOTIFYICONDATA);
-	nic.hWnd = icon_wnd;
-	nic.uID = 0;
-	nic.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_STATE | NIF_GUID;
-	nic.uCallbackMessage = WM_USER;
-	nic.dwStateMask = NIS_HIDDEN;
-	nic.dwState = 0;
+		strcpy_s(nic.szTip, "warpd");
+		nic.hIcon = icon;
+		nic.cbSize = sizeof(NOTIFYICONDATA);
+		nic.hWnd = icon_wnd;
+		nic.uID = 0;
+		nic.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_STATE | NIF_GUID;
+		nic.uCallbackMessage = WM_USER;
+		nic.dwStateMask = NIS_HIDDEN;
+		nic.dwState = 0;
 
-	Shell_NotifyIconA(NIM_ADD, &nic);
+		if (!Shell_NotifyIconA(NIM_ADD, &nic)) {
+			throw std::runtime_error("Failed to add system tray icon");
+		}
 
-	icon_menu = CreatePopupMenu();
-	for (size_t i = 0; i < icon_menu_items.size(); i++)
-		AppendMenu(icon_menu, MF_STRING, static_cast<UINT_PTR>(i), icon_menu_items[i].c_str());
+		icon_menu = CreatePopupMenu();
+		if (!icon_menu) {
+			throw std::runtime_error("Failed to create popup menu");
+		}
+		
+		for (size_t i = 0; i < icon_menu_items.size(); i++) {
+			if (!AppendMenu(icon_menu, MF_STRING, static_cast<UINT_PTR>(i), icon_menu_items[i].c_str())) {
+				throw std::runtime_error("Failed to add menu item: " + icon_menu_items[i]);
+			}
+		}
+	} catch (const std::exception& e) {
+		OutputDebugStringA(("Error in init_icon: " + std::string(e.what()) + "\n").c_str());
+		throw;
+	}
 }
 
 static DWORD WINAPI icon_thread(void *arg) 
 {
-	HICON icon = LoadIcon(GetModuleHandleA(NULL), "IDI_APPLICATION");
-	init_icon(icon);
+	try {
+		HICON icon = LoadIcon(GetModuleHandleA(NULL), "IDI_APPLICATION");
+		if (!icon) {
+			throw std::runtime_error("Failed to load application icon");
+		}
+		
+		init_icon(icon);
 
-	while (true) {
-		MSG msg;
-		GetMessage(&msg, 0, 0, 0);
-		DispatchMessage(&msg);
+		while (true) {
+			MSG msg;
+			if (GetMessage(&msg, 0, 0, 0) <= 0) {
+				break; // WM_QUIT received
+			}
+			DispatchMessage(&msg);
+		}
+	} catch (const std::exception& e) {
+		OutputDebugStringA(("Error in icon_thread: " + std::string(e.what()) + "\n").c_str());
 	}
 
 	return 0;
@@ -161,35 +197,68 @@ void redirect_stdout()
 
 int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nShowCmd)
 {
-	CreateMutex( NULL, TRUE, "warpd" );
+	try {
+		HANDLE mutex = CreateMutex(NULL, TRUE, "warpd");
+		if (!mutex) {
+			throw std::runtime_error("Failed to create mutex");
+		}
 
-	if (GetLastError() == ERROR_ALREADY_EXISTS) {
-		MessageBox(NULL, "warpd is already running", "", MB_OK|MB_ICONSTOP);
-		exit(0);
+		if (GetLastError() == ERROR_ALREADY_EXISTS) {
+			MessageBox(NULL, "warpd is already running", "", MB_OK|MB_ICONSTOP);
+			CloseHandle(mutex);
+			return 0;
+		}
+
+		// Use modern C++ string handling
+		char appdata_path[MAX_PATH];
+		if (GetEnvironmentVariableA("APPDATA", appdata_path, MAX_PATH) > 0) {
+			config_dir = std::string(appdata_path) + "\\warpd";
+			config_path = config_dir + "\\warpd.conf";
+		} else {
+			// Fallback
+			config_dir = "C:\\Users\\Default\\AppData\\Roaming\\warpd";
+			config_path = config_dir + "\\warpd.conf";
+		}
+
+		// Create config directory if it doesn't exist
+		if (!CreateDirectoryA(config_dir.c_str(), NULL)) {
+			DWORD error = GetLastError();
+			if (error != ERROR_ALREADY_EXISTS) {
+				throw std::runtime_error("Failed to create config directory: " + std::to_string(error));
+			}
+		}
+		
+		// Create default config file if it doesn't exist
+		HANDLE fh = CreateFileA(config_path.c_str(), GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+		if (fh != INVALID_HANDLE_VALUE) {
+			CloseHandle(fh);
+		} else {
+			DWORD error = GetLastError();
+			if (error != ERROR_FILE_EXISTS) {
+				// Log warning but don't fail
+				OutputDebugStringA(("Warning: Could not create config file: " + std::to_string(error) + "\n").c_str());
+			}
+		}
+
+		// Create icon thread
+		HANDLE thread_handle = CreateThread(0, 0, icon_thread, 0, 0, NULL);
+		if (!thread_handle) {
+			throw std::runtime_error("Failed to create icon thread");
+		}
+		CloseHandle(thread_handle); // We don't need to keep the handle
+
+		platform_run(platform_main);
+
+		// Clean up mutex
+		CloseHandle(mutex);
+		return 0;
+	} catch (const std::exception& e) {
+		// Show error message to user
+		std::string error_msg = "warpd error: " + std::string(e.what());
+		MessageBoxA(NULL, error_msg.c_str(), "warpd", MB_OK | MB_ICONERROR);
+		OutputDebugStringA((error_msg + "\n").c_str());
+		return 1;
 	}
-
-	// Use modern C++ string handling
-	char appdata_path[MAX_PATH];
-	if (GetEnvironmentVariableA("APPDATA", appdata_path, MAX_PATH) > 0) {
-		config_dir = std::string(appdata_path) + "\\warpd";
-		config_path = config_dir + "\\warpd.conf";
-	} else {
-		// Fallback
-		config_dir = "C:\\Users\\Default\\AppData\\Roaming\\warpd";
-		config_path = config_dir + "\\warpd.conf";
-	}
-
-	CreateDirectoryA(config_dir.c_str(), NULL);
-	HANDLE fh = CreateFileA(config_path.c_str(), GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
-	if (fh != INVALID_HANDLE_VALUE) {
-		CloseHandle(fh);
-	}
-
-	CreateThread(0, 0, icon_thread, 0, 0, NULL);
-
-	platform_run(platform_main);
-
-	return 0;
 }
 
 } // extern "C"

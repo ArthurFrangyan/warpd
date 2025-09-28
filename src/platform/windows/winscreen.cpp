@@ -2,9 +2,65 @@
 #include <vector>
 #include <memory>
 #include <map>
+#include <unordered_map>
+#include <stdexcept>
+#include <algorithm>
+#include <string>
 
 #define TRANSPARENT_COLOR RGB(0,0,1)
 #define AcquireMutex(mtx) assert(WaitForSingleObject(mtx, INFINITE) == WAIT_OBJECT_0)
+
+// RAII wrapper for Windows handles
+class HandleWrapper {
+public:
+    explicit HandleWrapper(HANDLE handle) : handle_(handle) {}
+    ~HandleWrapper() { if (handle_ && handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_); }
+    
+    HANDLE get() const { return handle_; }
+    HANDLE release() { HANDLE h = handle_; handle_ = nullptr; return h; }
+    
+    HandleWrapper(const HandleWrapper&) = delete;
+    HandleWrapper& operator=(const HandleWrapper&) = delete;
+    
+    HandleWrapper(HandleWrapper&& other) noexcept : handle_(other.handle_) { other.handle_ = nullptr; }
+    HandleWrapper& operator=(HandleWrapper&& other) noexcept {
+        if (this != &other) {
+            if (handle_ && handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+            handle_ = other.handle_;
+            other.handle_ = nullptr;
+        }
+        return *this;
+    }
+    
+private:
+    HANDLE handle_;
+};
+
+// RAII wrapper for GDI objects
+class GDIObjectWrapper {
+public:
+    explicit GDIObjectWrapper(HGDIOBJ obj) : obj_(obj) {}
+    ~GDIObjectWrapper() { if (obj_) DeleteObject(obj_); }
+    
+    HGDIOBJ get() const { return obj_; }
+    HGDIOBJ release() { HGDIOBJ obj = obj_; obj_ = nullptr; return obj; }
+    
+    GDIObjectWrapper(const GDIObjectWrapper&) = delete;
+    GDIObjectWrapper& operator=(const GDIObjectWrapper&) = delete;
+    
+    GDIObjectWrapper(GDIObjectWrapper&& other) noexcept : obj_(other.obj_) { other.obj_ = nullptr; }
+    GDIObjectWrapper& operator=(GDIObjectWrapper&& other) noexcept {
+        if (this != &other) {
+            if (obj_) DeleteObject(obj_);
+            obj_ = other.obj_;
+            other.obj_ = nullptr;
+        }
+        return *this;
+    }
+    
+private:
+    HGDIOBJ obj_;
+};
 
 static DWORD ui_thread_id;
 static HANDLE mtx;
@@ -34,106 +90,139 @@ struct screen {
 
 static COLORREF hint_bgcol;
 static COLORREF hint_fgcol;
-static HFONT hint_font = NULL;
+static GDIObjectWrapper hint_font_wrapper(nullptr);
 static int hint_border_radius = 0;
 
 static std::vector<screen> screens;
 
+// Improved brush cache with better performance
+class BrushCache {
+private:
+    std::unordered_map<COLORREF, GDIObjectWrapper> cache_;
+    
+public:
+    HBRUSH getBrush(COLORREF color) {
+        auto it = cache_.find(color);
+        if (it != cache_.end()) {
+            return static_cast<HBRUSH>(it->second.get());
+        }
+        
+        HBRUSH brush = CreateSolidBrush(color);
+        if (!brush) {
+            throw std::runtime_error("Failed to create solid brush");
+        }
+        
+        cache_.emplace(color, GDIObjectWrapper(brush));
+        return brush;
+    }
+    
+    void clear() {
+        cache_.clear();
+    }
+};
+
+static BrushCache brush_cache;
+
 static void draw_hints(struct screen *scr)
 {
-	HBRUSH bgbrush = CreateSolidBrush(hint_bgcol);
-	HFONT old_font = NULL;
+	try {
+		// Use RAII for brush management
+		GDIObjectWrapper bgbrush_wrapper(CreateSolidBrush(hint_bgcol));
+		if (!bgbrush_wrapper.get()) {
+			throw std::runtime_error("Failed to create background brush");
+		}
+		
+		HBRUSH bgbrush = static_cast<HBRUSH>(bgbrush_wrapper.get());
+		HFONT old_font = NULL;
 
-	SetBkColor(scr->dc, hint_bgcol);
-	SetTextColor(scr->dc, hint_fgcol);
+		SetBkColor(scr->dc, hint_bgcol);
+		SetTextColor(scr->dc, hint_fgcol);
 
-	// Set the hint font if available
-	if (hint_font) {
-		old_font = (HFONT)SelectObject(scr->dc, hint_font);
-	}
-
-	for (size_t i = 0; i < scr->nhints; i++) {
-		RECT rect;
-		struct hint *h = &scr->hints[i];
-
-		rect.left = h->x;
-		rect.top = h->y;
-		rect.right = h->x + h->w;
-		rect.bottom = h->y + h->h;
-
-		// Draw background with optional border radius
-		if (hint_border_radius > 0) {
-			// For now, use regular rectangle. TODO: implement rounded rectangles
-			FillRect(scr->dc, &rect, bgbrush);
-		} else {
-			FillRect(scr->dc, &rect, bgbrush);
+		// Set the hint font if available
+		if (hint_font_wrapper.get()) {
+			old_font = static_cast<HFONT>(SelectObject(scr->dc, hint_font_wrapper.get()));
 		}
 
-		// Convert UTF-8 to wide string for proper Unicode support
-		int label_len = MultiByteToWideChar(CP_UTF8, 0, h->label, -1, NULL, 0);
-		if (label_len > 0) {
-			wchar_t *wlabel = new wchar_t[label_len];
-			MultiByteToWideChar(CP_UTF8, 0, h->label, -1, wlabel, label_len);
-			
-			// Draw text with proper Unicode support
-			DrawTextW(scr->dc, wlabel, -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-			
-			delete[] wlabel;
-		} else {
-			// Fallback to ANSI if UTF-8 conversion fails
-			DrawTextA(scr->dc, h->label, -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+		for (size_t i = 0; i < scr->nhints; i++) {
+			RECT rect;
+			const struct hint *h = &scr->hints[i];
+
+			rect.left = h->x;
+			rect.top = h->y;
+			rect.right = h->x + h->w;
+			rect.bottom = h->y + h->h;
+
+			// Draw background with optional border radius
+			if (hint_border_radius > 0) {
+				// For now, use regular rectangle. TODO: implement rounded rectangles
+				FillRect(scr->dc, &rect, bgbrush);
+			} else {
+				FillRect(scr->dc, &rect, bgbrush);
+			}
+
+			// Convert UTF-8 to wide string for proper Unicode support
+			int label_len = MultiByteToWideChar(CP_UTF8, 0, h->label, -1, NULL, 0);
+			if (label_len > 0) {
+				// Use RAII for string management
+				std::vector<wchar_t> wlabel(label_len);
+				MultiByteToWideChar(CP_UTF8, 0, h->label, -1, wlabel.data(), label_len);
+				
+				// Draw text with proper Unicode support
+				DrawTextW(scr->dc, wlabel.data(), -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+			} else {
+				// Fallback to ANSI if UTF-8 conversion fails
+				DrawTextA(scr->dc, h->label, -1, &rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+			}
 		}
-	}
 
-	// Restore old font
-	if (old_font) {
-		SelectObject(scr->dc, old_font);
+		// Restore old font
+		if (old_font) {
+			SelectObject(scr->dc, old_font);
+		}
+	} catch (const std::exception& e) {
+		// Log error but don't crash the application
+		OutputDebugStringA(("Error in draw_hints: " + std::string(e.what()) + "\n").c_str());
 	}
-
-	DeleteObject(bgbrush);
 }
 
 static void clear(struct screen *scr)
 {
 	RECT rect;
-	static HBRUSH br = 0;
-
-	if (!br)
-		br = CreateSolidBrush(TRANSPARENT_COLOR);
+	static GDIObjectWrapper br_wrapper(nullptr);
+	
+	if (!br_wrapper.get()) {
+		HBRUSH br = CreateSolidBrush(TRANSPARENT_COLOR);
+		if (!br) {
+			throw std::runtime_error("Failed to create transparent brush");
+		}
+		br_wrapper = GDIObjectWrapper(br);
+	}
 
 	rect.left = scr->x;
 	rect.top = scr->y;
 	rect.right = scr->x + scr->w;
 	rect.bottom = scr->y + scr->h;
 
-	FillRect(scr->dc, &rect, br);
+	FillRect(scr->dc, &rect, static_cast<HBRUSH>(br_wrapper.get()));
 }
 
 static void redraw(struct screen *scr)
 {
-	clear(scr);
-
-	// Optimize brush creation by caching brushes by color
-	static std::map<COLORREF, HBRUSH> brush_cache;
-	
-	for (size_t i = 0; i < scr->nboxes; i++) {
-		COLORREF color = scr->boxes[i].color;
-		HBRUSH brush;
+	try {
+		clear(scr);
 		
-		// Check if we already have a brush for this color
-		auto it = brush_cache.find(color);
-		if (it != brush_cache.end()) {
-			brush = it->second;
-		} else {
-			// Create new brush and cache it
-			brush = CreateSolidBrush(color);
-			brush_cache[color] = brush;
+		// Use the improved brush cache
+		for (size_t i = 0; i < scr->nboxes; i++) {
+			COLORREF color = scr->boxes[i].color;
+			HBRUSH brush = brush_cache.getBrush(color);
+			FillRect(scr->dc, &scr->boxes[i].rect, brush);
 		}
-		
-		FillRect(scr->dc, &scr->boxes[i].rect, brush);
-	}
 
-	draw_hints(scr);
+		draw_hints(scr);
+	} catch (const std::exception& e) {
+		// Log error but don't crash the application
+		OutputDebugStringA(("Error in redraw: " + std::string(e.what()) + "\n").c_str());
+	}
 }
 
 LRESULT CALLBACK OverlayRedrawProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
@@ -303,39 +392,45 @@ extern "C" void wn_screen_set_hintinfo(COLORREF _hint_bgcol, COLORREF _hint_fgco
 
 extern "C" void wn_screen_set_hint_font(const char *font_family, int font_size)
 {
-	// Clean up old font
-	if (hint_font) {
-		DeleteObject(hint_font);
-		hint_font = NULL;
-	}
+	try {
+		// Clean up old font using RAII
+		hint_font_wrapper = GDIObjectWrapper(nullptr);
 
-	// Create new font
-	if (font_family && strlen(font_family) > 0) {
-		// Convert font family to wide string
-		int family_len = MultiByteToWideChar(CP_UTF8, 0, font_family, -1, NULL, 0);
-		if (family_len > 0) {
-			wchar_t *wfont_family = new wchar_t[family_len];
-			MultiByteToWideChar(CP_UTF8, 0, font_family, -1, wfont_family, family_len);
-			
-			hint_font = CreateFontW(
-				font_size > 0 ? font_size : 14,  // Height
-				0,                               // Width
-				0,                               // Escapement
-				0,                               // Orientation
-				FW_NORMAL,                       // Weight
-				FALSE,                           // Italic
-				FALSE,                           // Underline
-				FALSE,                           // StrikeOut
-				DEFAULT_CHARSET,                 // CharSet
-				OUT_DEFAULT_PRECIS,              // OutPrecision
-				CLIP_DEFAULT_PRECIS,             // ClipPrecision
-				ANTIALIASED_QUALITY,             // Quality
-				DEFAULT_PITCH | FF_DONTCARE,     // PitchAndFamily
-				wfont_family                     // FaceName
-			);
-			
-			delete[] wfont_family;
+		// Create new font
+		if (font_family && strlen(font_family) > 0) {
+			// Convert font family to wide string using RAII
+			int family_len = MultiByteToWideChar(CP_UTF8, 0, font_family, -1, NULL, 0);
+			if (family_len > 0) {
+				std::vector<wchar_t> wfont_family(family_len);
+				MultiByteToWideChar(CP_UTF8, 0, font_family, -1, wfont_family.data(), family_len);
+				
+				HFONT font = CreateFontW(
+					font_size > 0 ? font_size : 14,  // Height
+					0,                               // Width
+					0,                               // Escapement
+					0,                               // Orientation
+					FW_NORMAL,                       // Weight
+					FALSE,                           // Italic
+					FALSE,                           // Underline
+					FALSE,                           // StrikeOut
+					DEFAULT_CHARSET,                 // CharSet
+					OUT_DEFAULT_PRECIS,              // OutPrecision
+					CLIP_DEFAULT_PRECIS,             // ClipPrecision
+					ANTIALIASED_QUALITY,             // Quality
+					DEFAULT_PITCH | FF_DONTCARE,     // PitchAndFamily
+					wfont_family.data()              // FaceName
+				);
+				
+				if (!font) {
+					throw std::runtime_error("Failed to create font");
+				}
+				
+				hint_font_wrapper = GDIObjectWrapper(font);
+			}
 		}
+	} catch (const std::exception& e) {
+		// Log error but don't crash the application
+		OutputDebugStringA(("Error in wn_screen_set_hint_font: " + std::string(e.what()) + "\n").c_str());
 	}
 }
 
@@ -346,18 +441,35 @@ extern "C" void wn_screen_set_hint_border_radius(int radius)
 
 extern "C" void wn_init_screen()
 {
-	mtx = CreateMutex(0, 0, NULL);
+	try {
+		mtx = CreateMutex(0, 0, NULL);
+		if (!mtx) {
+			throw std::runtime_error("Failed to create mutex");
+		}
 
-	// Create event for proper synchronization
-	static HANDLE init_event = CreateEvent(NULL, TRUE, FALSE, NULL);
-	
-	CreateThread(0, 0, uithread, &init_event, 0, &ui_thread_id);
-	
-	// Wait for initialization to complete with timeout
-	DWORD result = WaitForSingleObject(init_event, 5000); // 5 second timeout
-	if (result != WAIT_OBJECT_0) {
-		// Fallback to sleep if event wait fails
-		Sleep(200);
+		// Create event for proper synchronization
+		static HandleWrapper init_event_wrapper(CreateEvent(NULL, TRUE, FALSE, NULL));
+		if (!init_event_wrapper.get()) {
+			throw std::runtime_error("Failed to create initialization event");
+		}
+		
+		HANDLE thread_handle = CreateThread(0, 0, uithread, init_event_wrapper.get(), 0, &ui_thread_id);
+		if (!thread_handle) {
+			throw std::runtime_error("Failed to create UI thread");
+		}
+		CloseHandle(thread_handle); // We only need the thread ID
+		
+		// Wait for initialization to complete with timeout
+		DWORD result = WaitForSingleObject(init_event_wrapper.get(), 5000); // 5 second timeout
+		if (result != WAIT_OBJECT_0) {
+			// Fallback to sleep if event wait fails
+			Sleep(200);
+			OutputDebugStringA("Warning: Screen initialization timeout, using fallback\n");
+		}
+	} catch (const std::exception& e) {
+		// Log error and rethrow as this is a critical initialization failure
+		OutputDebugStringA(("Critical error in wn_init_screen: " + std::string(e.what()) + "\n").c_str());
+		throw;
 	}
 }
 
