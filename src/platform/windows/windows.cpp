@@ -1,6 +1,11 @@
-
 #define UNICODE 1
-#include "windows.h"
+#include <cstring>
+#include <cstdlib>
+#include <vector>
+#include <memory>
+
+extern "C" {
+#include "windows.hpp"
 
 static int keyboard_grabbed = 0;
 
@@ -9,8 +14,7 @@ static size_t ngrab_events;
 
 static int is_grabbed_key(uint8_t code, uint8_t mods)
 {
-	size_t i;
-	for (i = 0; i < ngrab_events; i++)
+	for (size_t i = 0; i < ngrab_events; i++)
 		if (grab_events[i].code == code && grab_events[i].mods == mods)
 			return 1;
 
@@ -30,7 +34,7 @@ static LRESULT CALLBACK keyboardHook(int nCode, WPARAM wParam, LPARAM lParam)
 	if (ev->flags & LLKHF_INJECTED)
 		goto passthrough;
 
-	//https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/ms644985(v=vs.85)
+	// https://learn.microsoft.com/en-us/previous-versions/windows/desktop/legacy/ms644985(v=vs.85)
 	switch (wParam) {
 		case WM_KEYDOWN:
 		case WM_SYSKEYDOWN:
@@ -56,7 +60,7 @@ static LRESULT CALLBACK keyboardHook(int nCode, WPARAM wParam, LPARAM lParam)
 		return 1;
 
 	if (keyboard_grabbed)
-		return 1;  //return non zero to consume the input
+		return 1;  // return non zero to consume the input
 
 passthrough:
 	return CallNextHookEx(NULL, nCode, wParam, lParam);
@@ -64,7 +68,6 @@ passthrough:
 
 static COLORREF str_to_colorref(const char *s)
 {
-
     #define HEXVAL(c) ((c >= '0' && c <= '9') ? (c-'0') :\
             (c >= 'a' && c <= 'f') ?  (c - 'a' + 10) :\
             (c-'A'+10))
@@ -85,7 +88,7 @@ static COLORREF str_to_colorref(const char *s)
 
 static void utf8_encode(const wchar_t *wstr, char *buf, size_t buf_sz)
 {
-    int nw = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, buf, buf_sz, NULL, NULL);
+    int nw = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, buf, static_cast<int>(buf_sz), NULL, NULL);
     buf[nw] = 0;
 }
 
@@ -108,7 +111,7 @@ static struct input_event *input_next_event(int timeout)
 
 	UINT_PTR timer = SetTimer(0, 0, timeout, 0);
 
-	while (1)
+	while (true)
 	{
 		GetMessage(&msg, 0, 0, 0);
 		TranslateMessage(&msg);
@@ -136,15 +139,23 @@ static struct input_event *input_next_event(int timeout)
 
 static void init_hint(const char *bg, const char *fg, int border_radius, const char *font_family)
 {
-	//TODO: handle font family and border radius.
 	wn_screen_set_hintinfo(str_to_colorref(bg), str_to_colorref(fg));
+	wn_screen_set_hint_border_radius(border_radius);
+	wn_screen_set_hint_font(font_family, 14); // Default font size of 14
 }
 
 //====================================================================================
 
 void screen_list(screen_t scr[MAX_SCREENS], size_t *n)
 {
-	printf("screen_list UNIMPLEMENTED\n");
+	*n = wn_get_screen_count();
+	if (*n > MAX_SCREENS) {
+		*n = MAX_SCREENS;
+	}
+	
+	for (size_t i = 0; i < *n; i++) {
+		scr[i] = wn_get_screen_by_index(i);
+	}
 }
 //====================================================================================
 
@@ -155,8 +166,8 @@ void mouse_show()
 
 void mouse_hide()
 {
-	static HANDLE hCursor = 0;
-	static HANDLE cursor = 0;
+	static HCURSOR hCursor = 0;
+	static HCURSOR cursor = 0;
 	if (!hCursor) {
 		uint8_t andmask[32*4];
 		uint8_t xormask[32*4];
@@ -168,37 +179,37 @@ void mouse_hide()
 		assert(cursor);
 	}
 
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32512);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32513);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32514);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32515);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32516);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32640);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32641);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32642);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32643);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32644);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32645);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32646);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32648);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32649);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32650);
-	hCursor = CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0);
+	hCursor = static_cast<HCURSOR>(CopyImage(cursor, IMAGE_CURSOR, 0, 0, 0));
 	SetSystemCursor(hCursor, 32651);
 }
 
@@ -217,14 +228,13 @@ static struct input_event *input_wait(struct input_event *events, size_t n)
 	grab_events = events;
 	ngrab_events = n;
 
-	while (1) {
-		size_t i;
+	while (true) {
 		struct input_event *ev = input_next_event(0);
 
 		if (!ev)
 			return ev;
 
-		for (i = 0; i < n; i++)
+		for (size_t i = 0; i < n; i++)
 			if (ev->pressed && events[i].code == ev->code && events[i].mods == ev->mods) {
 				grab_events = NULL;
 				ngrab_events = 0;
@@ -233,7 +243,6 @@ static struct input_event *input_wait(struct input_event *events, size_t n)
 			}
 	}
 }
-
 
 static void scroll(int direction)
 {
@@ -246,60 +255,55 @@ static void scroll(int direction)
 
 static const char *input_lookup_name(uint8_t code, int shifted)
 {
-	static char *keymap[256];
-	static char *shifted_keymap[256];
-	static int init = 0;
+	static std::vector<std::unique_ptr<char[]>> keymap(256);
+	static std::vector<std::unique_ptr<char[]>> shifted_keymap(256);
+	static bool init = false;
 
-	//FIXME: account for keymap changes.
+	// FIXME: account for keymap changes.
 	if (!init) {
 		wchar_t buf[64];
 		uint8_t state[256] = {0};
-		int code;
-		int ret;
 
-		for (code = 0; code < 256; code++) {
-			char *name = malloc(64);
-			char *shifted_name = malloc(64);
+		for (int code = 0; code < 256; code++) {
+			keymap[code] = std::make_unique<char[]>(64);
+			shifted_keymap[code] = std::make_unique<char[]>(64);
 
 			state[VK_SHIFT] = 0;
-			ret = ToUnicode(code, 0, state, buf, sizeof buf / sizeof buf[0], 0);
-			utf8_encode(buf, name, 64);
+			int ret = ToUnicode(code, 0, state, buf, sizeof buf / sizeof buf[0], 0);
+			utf8_encode(buf, keymap[code].get(), 64);
 			if (!ret)
-				strcpy(name, "UNKNOWN");
+				strcpy_s(keymap[code].get(), 64, "UNKNOWN");
 
 			state[VK_SHIFT] = 0xff;
 			ret = ToUnicode(code, 0, state, buf, sizeof buf / sizeof buf[0], 0);
-			utf8_encode(buf, shifted_name, 64);
+			utf8_encode(buf, shifted_keymap[code].get(), 64);
 			if (!ret)
-				strcpy(shifted_name, "UNKNOWN");
+				strcpy_s(shifted_keymap[code].get(), 64, "UNKNOWN");
 
-			switch (name[0]) {
-				case '\033': strcpy(name, "esc"); break;
-				case '\x08': strcpy(name, "backspace"); break;
-				case '\x0d': strcpy(name, "enter"); break;
-				case '\x20': strcpy(name, "space"); break;
+			switch (keymap[code][0]) {
+				case '\033': strcpy_s(keymap[code].get(), 64, "esc"); break;
+				case '\x08': strcpy_s(keymap[code].get(), 64, "backspace"); break;
+				case '\x0d': strcpy_s(keymap[code].get(), 64, "enter"); break;
+				case '\x20': strcpy_s(keymap[code].get(), 64, "space"); break;
 			}
-
-			keymap[code] = name;
-			shifted_keymap[code] = shifted_name;
 		}
 
-		//Fix up conflicting codes
-		strcpy(keymap[0x6E], "decimal"); //Avoid conflict with "." (0xBE)
-		strcpy(shifted_keymap[0x6E], "decimal"); //Avoid conflict with "." (0xBE)
+		// Fix up conflicting codes
+		strcpy_s(keymap[0x6E].get(), 64, "decimal"); // Avoid conflict with "." (0xBE)
+		strcpy_s(shifted_keymap[0x6E].get(), 64, "decimal"); // Avoid conflict with "." (0xBE)
 
-		init++;
+		init = true;
 	}
 
 	if (shifted)
-		return shifted_keymap[code];
+		return shifted_keymap[code].get();
 	else
-		return keymap[code];
+		return keymap[code].get();
 }
 
 static void send_key(uint8_t code, int pressed)
 {
-	INPUT input;
+	INPUT input = {0};
 
 	input.type = INPUT_KEYBOARD;
 	input.ki.wVk = code;
@@ -316,16 +320,15 @@ static void copy_selection()
 	send_key(VK_CONTROL, 0);
 }
 
-
 static uint8_t input_lookup_code(const char *name, int *shifted)
 {
-	//TODO: fixme (eliminate input_lookup_code in platform.h and move reverse lookups into the calling code)
+	// TODO: fixme (eliminate input_lookup_code in platform.h and move reverse lookups into the calling code)
 
-	for (int i=0;i<256;i++) {
+	for (int i = 0; i < 256; i++) {
 		if (!strcmp(input_lookup_name(i, 0), name)) {
 			*shifted = 0;
 			return i;
-		} else if(!strcmp(input_lookup_name(i, 1), name)) {
+		} else if (!strcmp(input_lookup_name(i, 1), name)) {
 			*shifted = 1;
 			return i;
 		}
@@ -366,8 +369,7 @@ static void mouse_move(screen_t scr, int x, int y)
 
 static void input_grab_keyboard()
 {
-	int i;
-	for (i = 0; i < 256; i++)
+	for (int i = 0; i < 256; i++)
 		if (GetKeyState(i))
 			send_key(i, 0);
 
@@ -446,7 +448,7 @@ void platform_run(int (*main)(struct platform *platform))
 	SetWindowsHookEx(WH_KEYBOARD_LL, keyboardHook, GetModuleHandle(NULL), 0);
 	wn_init_screen();
 
-	static struct platform platform;
+	static struct platform platform = {0};
 
 	platform.init_hint = init_hint;
 	platform.hint_draw = hint_draw;
@@ -475,3 +477,5 @@ void platform_run(int (*main)(struct platform *platform))
 
 	exit(main(&platform));
 }
+
+} // extern "C"

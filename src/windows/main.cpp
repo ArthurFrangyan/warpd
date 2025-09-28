@@ -4,20 +4,26 @@
  * © 2019 Raheman Vaiya (see: LICENSE).
  */
 
-#include "../warpd.h"
-
-#include <assert.h>
-#include <direct.h>
-#include <stdio.h>
+#include <cassert>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <io.h>
+#include <fcntl.h>
 #include <windows.h>
 #include <winuser.h>
 
+extern "C" {
+#include "../warpd.h"
+
+// Global variables
 static HWND icon_wnd;
 static HMENU icon_menu;
-static char config_path[1024];
-static char config_dir[1024];
+static std::string config_path;
+static std::string config_dir;
 
-static const char *icon_menu_items[] = {
+static const std::vector<std::string> icon_menu_items = {
 	"edit config",
 	"help",
 	"exit",
@@ -27,7 +33,7 @@ struct platform *platform;
 
 uint64_t get_time_us()
 {
-    static LARGE_INTEGER tps = {0}; //ticks per second
+    static LARGE_INTEGER tps = {0}; // ticks per second
 	LARGE_INTEGER ticks;
 
     if (!tps.QuadPart)
@@ -54,22 +60,24 @@ static LRESULT CALLBACK IconWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARA
 						icon_wnd,
 						NULL);
 			}
-
 			break;
 
 		case WM_COMMAND:
-			if (!strcmp(icon_menu_items[wParam], "help")) {
-				ShellExecute(NULL, "open", "https://github.com/rvaiya/warpd/blob/master/warpd.1.md", NULL, NULL, SW_SHOWNORMAL);
-			} else if (!strcmp(icon_menu_items[wParam], "exit")) {
-				NOTIFYICONDATA nic = {0};
-				nic.cbSize = sizeof(NOTIFYICONDATA);
-				nic.uID = 0;
+			if (wParam < icon_menu_items.size()) {
+				const std::string& item = icon_menu_items[wParam];
+				if (item == "help") {
+					ShellExecute(NULL, "open", "https://github.com/rvaiya/warpd/blob/master/warpd.1.md", NULL, NULL, SW_SHOWNORMAL);
+				} else if (item == "exit") {
+					NOTIFYICONDATA nic = {0};
+					nic.cbSize = sizeof(NOTIFYICONDATA);
+					nic.uID = 0;
 
-				Shell_NotifyIconA(NIM_DELETE, &nic);
-				exit(0);
-			} else if (!strcmp(icon_menu_items[wParam], "edit config")) {
-				//TODO: make this path globall accessible
-				ShellExecute(NULL, "edit", config_path, NULL, NULL, SW_SHOWNORMAL);
+					Shell_NotifyIconA(NIM_DELETE, &nic);
+					exit(0);
+				} else if (item == "edit config") {
+					// TODO: make this path globally accessible
+					ShellExecute(NULL, "edit", config_path.c_str(), NULL, NULL, SW_SHOWNORMAL);
+				}
 			}
 			break;
 	}
@@ -79,11 +87,10 @@ static LRESULT CALLBACK IconWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARA
 
 static void init_icon(HICON icon)
 {
-	int i;
 	static WNDCLASS wc = {0};
-	static int init = 0;
+	static bool init = false;
 
-	char CLASS_NAME[] = "warpd-iconwindow";
+	const char CLASS_NAME[] = "warpd-iconwindow";
 
 	HINSTANCE hInstance = GetModuleHandle(NULL);
 
@@ -98,9 +105,9 @@ static void init_icon(HICON icon)
 
 	assert(icon_wnd);
 
-	NOTIFYICONDATA nic;
+	NOTIFYICONDATA nic = {0};
 
-	strcpy(nic.szTip, "warpd");
+	strcpy_s(nic.szTip, "warpd");
 	nic.hIcon = icon;
 	nic.cbSize = sizeof(NOTIFYICONDATA);
 	nic.hWnd = icon_wnd;
@@ -113,17 +120,16 @@ static void init_icon(HICON icon)
 	Shell_NotifyIconA(NIM_ADD, &nic);
 
 	icon_menu = CreatePopupMenu();
-	for (i = 0; i < sizeof icon_menu_items / sizeof icon_menu_items[0]; i++)
-		AppendMenu(icon_menu, MF_STRING, i, icon_menu_items[i]);
+	for (size_t i = 0; i < icon_menu_items.size(); i++)
+		AppendMenu(icon_menu, MF_STRING, static_cast<UINT_PTR>(i), icon_menu_items[i].c_str());
 }
-
 
 static DWORD WINAPI icon_thread(void *arg) 
 {
 	HICON icon = LoadIcon(GetModuleHandleA(NULL), "IDI_APPLICATION");
 	init_icon(icon);
 
-	while (1) {
+	while (true) {
 		MSG msg;
 		GetMessage(&msg, 0, 0, 0);
 		DispatchMessage(&msg);
@@ -135,43 +141,55 @@ static DWORD WINAPI icon_thread(void *arg)
 static int platform_main(struct platform *_platform)
 {
 	platform = _platform;
-	parse_config(config_path);
+	parse_config(config_path.c_str());
 	init_mouse();
 	init_hints();
 
-	daemon_loop(config_path); //FIXME pass in a proper path + implement monitor_file
+	daemon_loop(config_path.c_str()); // FIXME: pass in a proper path + implement monitor_file
 
 	return 0;
 }
 
 void redirect_stdout()
 {
-	long lStdHandle = (long)GetStdHandle(STD_OUTPUT_HANDLE);
-	int hConHandle = _open_osfhandle(lStdHandle, _O_TEXT);
+	HANDLE hStdHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+	int hConHandle = _open_osfhandle(reinterpret_cast<intptr_t>(hStdHandle), _O_TEXT);
 	FILE *fp = _fdopen( hConHandle, "w" );
 	*stdout = *fp;
 	setvbuf( stdout, NULL, _IONBF, 0 );
 }
 
-
 int WINAPI WinMain (HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nShowCmd)
 {
 	CreateMutex( NULL, TRUE, "warpd" );
 
-	if (GetLastError() ==  ERROR_ALREADY_EXISTS) {
+	if (GetLastError() == ERROR_ALREADY_EXISTS) {
 		MessageBox(NULL, "warpd is already running", "", MB_OK|MB_ICONSTOP);
 		exit(0);
 	}
 
-	sprintf(config_dir, "%s\\warpd", getenv("APPDATA"));
-	sprintf(config_path, "%s\\warpd.conf", config_dir);
+	// Use modern C++ string handling
+	char appdata_path[MAX_PATH];
+	if (GetEnvironmentVariableA("APPDATA", appdata_path, MAX_PATH) > 0) {
+		config_dir = std::string(appdata_path) + "\\warpd";
+		config_path = config_dir + "\\warpd.conf";
+	} else {
+		// Fallback
+		config_dir = "C:\\Users\\Default\\AppData\\Roaming\\warpd";
+		config_path = config_dir + "\\warpd.conf";
+	}
 
-	CreateDirectory(config_dir, NULL);
-	HANDLE fh = CreateFile(config_path, GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
-	CloseHandle(fh);
+	CreateDirectoryA(config_dir.c_str(), NULL);
+	HANDLE fh = CreateFileA(config_path.c_str(), GENERIC_WRITE, 0, 0, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, 0);
+	if (fh != INVALID_HANDLE_VALUE) {
+		CloseHandle(fh);
+	}
 
 	CreateThread(0, 0, icon_thread, 0, 0, NULL);
 
 	platform_run(platform_main);
 
+	return 0;
 }
+
+} // extern "C"
