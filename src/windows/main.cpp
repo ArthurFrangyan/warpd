@@ -14,7 +14,7 @@
 #include <io.h>
 #include <fcntl.h>
 #include <windows.h>
-#include <winuser.h>
+#include <shellapi.h>
 
 extern "C" {
 #include "../warpd.h"
@@ -24,6 +24,7 @@ static HWND icon_wnd;
 static HMENU icon_menu;
 static std::string config_path;
 static std::string config_dir;
+static const GUID WARPD_TRAY_GUID = {0x1ab5f9de, 0x2c09, 0x4f8d, {0x9a, 0x92, 0xf0, 0x3a, 0x0a, 0x7b, 0x4d, 0xe1}};
 
 static const std::vector<std::string> icon_menu_items = {
 	"edit config",
@@ -36,109 +37,110 @@ struct platform *platform;
 uint64_t get_time_us()
 {
     static LARGE_INTEGER tps = {0}; // ticks per second
-	LARGE_INTEGER ticks;
+    LARGE_INTEGER ticks;
 
     if (!tps.QuadPart)
         assert(QueryPerformanceFrequency(&tps));
 
-	QueryPerformanceCounter(&ticks);
-	return (ticks.QuadPart * 1E6) / tps.QuadPart;
+    QueryPerformanceCounter(&ticks);
+    return (ticks.QuadPart * 1E6) / tps.QuadPart;
 }
 
 static LRESULT CALLBACK IconWindowProc(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam)
 {
-	switch (Msg) {
-		case WM_CLOSE:
-			ShowWindow(hWnd, SW_HIDE);
-			return 1;
-			break;
-		case WM_USER:
-			if (lParam == WM_RBUTTONDOWN) {
-				POINT pt;
-				GetCursorPos(&pt);
-				TrackPopupMenu(icon_menu, TPM_RIGHTALIGN,
-						pt.x, pt.y,
-						0,
-						icon_wnd,
-						NULL);
-			}
-			break;
+    switch (Msg) {
+        case WM_CLOSE:
+            ShowWindow(hWnd, SW_HIDE);
+            return 1;
 
-		case WM_COMMAND:
-			if (wParam < icon_menu_items.size()) {
-				const std::string& item = icon_menu_items[wParam];
-				if (item == "help") {
-					ShellExecute(NULL, "open", "https://github.com/rvaiya/warpd/blob/master/warpd.1.md", NULL, NULL, SW_SHOWNORMAL);
-				} else if (item == "exit") {
-					NOTIFYICONDATA nic = {0};
-					nic.cbSize = sizeof(NOTIFYICONDATA);
-					nic.uID = 0;
+        case WM_USER:
+            if (lParam == WM_RBUTTONDOWN || lParam == WM_CONTEXTMENU) {
+                POINT pt;
+                GetCursorPos(&pt);
+                SetForegroundWindow(icon_wnd);
+                TrackPopupMenu(icon_menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, icon_wnd, NULL);
+                PostMessage(icon_wnd, WM_NULL, 0, 0);
+            }
+            break;
 
-					Shell_NotifyIconA(NIM_DELETE, &nic);
-					exit(0);
-				} else if (item == "edit config") {
-					// TODO: make this path globally accessible
-					ShellExecute(NULL, "edit", config_path.c_str(), NULL, NULL, SW_SHOWNORMAL);
-				}
-			}
-			break;
-	}
+        case WM_COMMAND:
+            if (wParam < icon_menu_items.size()) {
+                const std::string& item = icon_menu_items[wParam];
+                if (item == "help") {
+                    ShellExecuteA(NULL, "open", "https://github.com/rvaiya/warpd/blob/master/warpd.1.md", NULL, NULL, SW_SHOWNORMAL);
+                } else if (item == "exit") {
+                    NOTIFYICONDATAA nic = {};
+                    nic.cbSize = sizeof(nic);
+                    nic.hWnd = icon_wnd;
+                    nic.uID = 0;
+                    nic.guidItem = WARPD_TRAY_GUID;
 
-	return DefWindowProc(hWnd, Msg, wParam, lParam);
+                    Shell_NotifyIconA(NIM_DELETE, &nic);
+                    PostQuitMessage(0);
+                    exit(0);
+                } else if (item == "edit config") {
+                    ShellExecuteA(NULL, "open", config_path.c_str(), NULL, NULL, SW_SHOWNORMAL);
+                }
+            }
+            break;
+    }
+
+    return DefWindowProc(hWnd, Msg, wParam, lParam);
 }
 
 static void init_icon(HICON icon)
 {
-	try {
-		static WNDCLASS wc = {0};
-		static bool init = false;
+    try {
+        static WNDCLASS wc = {0};
+        static bool init = false;
 
-		const char CLASS_NAME[] = "warpd-iconwindow";
+        const char CLASS_NAME[] = "warpd-iconwindow";
 
-		HINSTANCE hInstance = GetModuleHandle(NULL);
-		if (!hInstance) {
-			throw std::runtime_error("Failed to get module handle");
-		}
+        HINSTANCE hInstance = GetModuleHandleA(NULL);
+        if (!hInstance) {
+            throw std::runtime_error("Failed to get module handle");
+        }
 
-		wc.lpfnWndProc = IconWindowProc; // Window callback function
-		wc.hInstance = hInstance;
-		wc.lpszClassName = CLASS_NAME;
-		wc.hbrBackground = CreateSolidBrush(RGB(255,0,0));
+        wc.lpfnWndProc = IconWindowProc; // Window callback function
+        wc.hInstance = hInstance;
+        wc.lpszClassName = CLASS_NAME;
+        wc.hbrBackground = CreateSolidBrush(RGB(255,0,0));
 
-		if (!RegisterClass(&wc)) {
-			DWORD error = GetLastError();
-			if (error != ERROR_CLASS_ALREADY_EXISTS) {
-				throw std::runtime_error("Failed to register window class: " + std::to_string(error));
-			}
-		}
+        if (!RegisterClassA(&wc)) {
+            DWORD error = GetLastError();
+            if (error != ERROR_CLASS_ALREADY_EXISTS) {
+                throw std::runtime_error("Failed to register window class: " + std::to_string(error));
+            }
+        }
 
-		icon_wnd = CreateWindowEx(WS_EX_TOOLWINDOW, CLASS_NAME, "warpd", WS_OVERLAPPEDWINDOW, 1, 1, 1, 1, NULL, NULL, hInstance, NULL);
+        icon_wnd = CreateWindowExA(WS_EX_TOOLWINDOW, CLASS_NAME, "warpd", WS_OVERLAPPEDWINDOW, 1, 1, 1, 1, NULL, NULL, hInstance, NULL);
 
-		if (!icon_wnd) {
-			throw std::runtime_error("Failed to create icon window");
-		}
+        if (!icon_wnd) {
+            throw std::runtime_error("Failed to create icon window");
+        }
 
-		NOTIFYICONDATA nic = {0};
+        NOTIFYICONDATAA nic = {};
+        nic.cbSize = sizeof(nic);
+        nic.hWnd = icon_wnd;
+        nic.uID = 0;
+        nic.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_GUID;
+        nic.uCallbackMessage = WM_USER;
+        nic.guidItem = WARPD_TRAY_GUID;
+        nic.hIcon = icon;
+        strncpy_s(nic.szTip, "warpd", _TRUNCATE);
 
-		strcpy_s(nic.szTip, "warpd");
-		nic.hIcon = icon;
-		nic.cbSize = sizeof(NOTIFYICONDATA);
-		nic.hWnd = icon_wnd;
-		nic.uID = 0;
-		nic.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_STATE | NIF_GUID;
-		nic.uCallbackMessage = WM_USER;
-		nic.dwStateMask = NIS_HIDDEN;
-		nic.dwState = 0;
+        if (!Shell_NotifyIconA(NIM_ADD, &nic)) {
+            throw std::runtime_error("Failed to add system tray icon");
+        }
 
-		if (!Shell_NotifyIconA(NIM_ADD, &nic)) {
-			throw std::runtime_error("Failed to add system tray icon");
-		}
+        NOTIFYICONDATAA version = nic;
+        version.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconA(NIM_SETVERSION, &version);
 
-		icon_menu = CreatePopupMenu();
-		if (!icon_menu) {
-			throw std::runtime_error("Failed to create popup menu");
-		}
-		
+        icon_menu = CreatePopupMenu();
+        if (!icon_menu) {
+            throw std::runtime_error("Failed to create popup menu");
+        }
 		for (size_t i = 0; i < icon_menu_items.size(); i++) {
 			if (!AppendMenu(icon_menu, MF_STRING, static_cast<UINT_PTR>(i), icon_menu_items[i].c_str())) {
 				throw std::runtime_error("Failed to add menu item: " + icon_menu_items[i]);
